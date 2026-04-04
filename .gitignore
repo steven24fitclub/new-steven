@@ -1,0 +1,5 @@
+node_modules/
+
+# Google OAuth credentials — never commit these
+credentials.json
+token.json

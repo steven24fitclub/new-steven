@@ -1,0 +1,16 @@
+{
+  "name": "write-like-steven",
+  "version": "1.0.0",
+  "description": "Analyze your Gmail and Google Docs to build a personal writing style skill for Claude Code",
+  "main": "setup.js",
+  "scripts": {
+    "setup": "node setup.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.51.0",
+    "googleapis": "^144.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
