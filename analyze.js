@@ -12,6 +12,7 @@
  */
 
 const Anthropic = require('@anthropic-ai/sdk');
+const { Client: NotionClient } = require('@notionhq/client');
 const fs = require('fs');
 const path = require('path');
 
@@ -22,6 +23,8 @@ const SKILL_DIR   = path.join(__dirname, '.claude', 'commands');
 const SKILL_PATH  = path.join(SKILL_DIR, 'write-like-steven.md');
 
 const MAX_CHARS_PER_FILE = 4000;
+const NOTION_PAGES_LIMIT = 20;
+const MAX_NOTION_CHARS = 5000;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -46,7 +49,65 @@ function readSamples(dir, label) {
   return samples;
 }
 
-function buildPrompt(emailSamples, docSamples) {
+// ── Notion ────────────────────────────────────────────────────────────────────
+
+function extractRichText(richText) {
+  return (richText || []).map((t) => t.plain_text).join('');
+}
+
+function extractBlockText(block) {
+  const type = block.type;
+  const data = block[type];
+  if (!data || !data.rich_text) return '';
+  return extractRichText(data.rich_text);
+}
+
+async function fetchNotionPageContent(notion, pageId) {
+  try {
+    const res = await notion.blocks.children.list({ block_id: pageId, page_size: 100 });
+    return res.results.map(extractBlockText).filter(Boolean).join('\n');
+  } catch {
+    return '';
+  }
+}
+
+async function fetchNotionPages(notionToken) {
+  step(`Fetching up to ${NOTION_PAGES_LIMIT} recent Notion pages…`);
+  const notion = new NotionClient({ auth: notionToken });
+
+  let results;
+  try {
+    const res = await notion.search({
+      filter: { property: 'object', value: 'page' },
+      sort: { direction: 'descending', timestamp: 'last_edited_time' },
+      page_size: NOTION_PAGES_LIMIT,
+    });
+    results = res.results;
+  } catch (err) {
+    log(`  Warning: Could not fetch Notion pages: ${err.message}`);
+    return [];
+  }
+
+  const pages = [];
+  for (const page of results) {
+    let title = 'Untitled';
+    const props = page.properties || {};
+    const titleProp = props.title || props.Name;
+    if (titleProp && titleProp.title) {
+      title = extractRichText(titleProp.title) || 'Untitled';
+    }
+
+    const text = await fetchNotionPageContent(notion, page.id);
+    if (!text.trim()) continue;
+
+    pages.push({ title, text: text.slice(0, MAX_NOTION_CHARS) });
+  }
+
+  step(`Fetched ${pages.length} Notion pages with content.`);
+  return pages;
+}
+
+function buildPrompt(emailSamples, docSamples, notionSamples = []) {
   const parts = [];
 
   if (emailSamples.length > 0) {
@@ -63,18 +124,25 @@ function buildPrompt(emailSamples, docSamples) {
     });
   }
 
+  if (notionSamples.length > 0) {
+    parts.push('\n=== NOTION PAGES ===\n');
+    notionSamples.forEach((s, i) => {
+      parts.push(`--- Page ${i + 1}: ${s.title} ---\n${s.text}\n`);
+    });
+  }
+
   return parts.join('\n');
 }
 
 // ── Analysis ──────────────────────────────────────────────────────────────────
 
-async function analyzeStyle(emailSamples, docSamples) {
+async function analyzeStyle(emailSamples, docSamples, notionSamples = []) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) die('ANTHROPIC_API_KEY is not set.\nExport it first: export ANTHROPIC_API_KEY=sk-ant-...');
 
   const client   = new Anthropic({ apiKey });
-  const samples  = buildPrompt(emailSamples, docSamples);
-  const total    = emailSamples.length + docSamples.length;
+  const samples  = buildPrompt(emailSamples, docSamples, notionSamples);
+  const total    = emailSamples.length + docSamples.length + notionSamples.length;
 
   step(`Sending ${total} samples to Claude Opus 4.6 for analysis…`);
 
@@ -157,10 +225,15 @@ Provide 10–14 concrete dos and don'ts in imperative form:
 
 // ── Skill Writer ──────────────────────────────────────────────────────────────
 
-function writeSkill(analysis, emailCount, docCount) {
+function writeSkill(analysis, emailCount, docCount, notionCount = 0) {
   fs.mkdirSync(SKILL_DIR, { recursive: true });
 
   const date = new Date().toISOString().slice(0, 10);
+  const sources = [
+    emailCount > 0 ? `${emailCount} email${emailCount !== 1 ? 's' : ''}` : null,
+    docCount > 0 ? `${docCount} document${docCount !== 1 ? 's' : ''}` : null,
+    notionCount > 0 ? `${notionCount} Notion page${notionCount !== 1 ? 's' : ''}` : null,
+  ].filter(Boolean).join(', ');
 
   const skill = `# Write Like Steven
 
@@ -177,7 +250,7 @@ Use this command to draft any content in Steven's authentic writing voice.
 
 ---
 
-*Style profile generated ${date} from ${emailCount} email${emailCount !== 1 ? 's' : ''} and ${docCount} document${docCount !== 1 ? 's' : ''}.*
+*Style profile generated ${date} from ${sources}.*
 
 ---
 
@@ -214,23 +287,31 @@ async function main() {
   step('Reading writing samples…');
   const emailSamples = readSamples(EMAILS_DIR, 'email');
   const docSamples   = readSamples(DOCS_DIR,   'doc');
+  const notionToken  = process.env.NOTION_TOKEN;
+  const notionSamples = notionToken ? await fetchNotionPages(notionToken) : [];
 
-  if (emailSamples.length === 0 && docSamples.length === 0) {
+  if (emailSamples.length === 0 && docSamples.length === 0 && notionSamples.length === 0) {
     die(
       'No samples found.\n\n' +
       'Add your writing as .txt files:\n' +
       '  samples/emails/   ← paste email bodies\n' +
       '  samples/docs/     ← export Google Docs as .txt\n\n' +
+      'Or set NOTION_TOKEN to fetch pages from Notion.\n\n' +
       'Then run: node analyze.js'
     );
   }
 
-  log(`  ✓ ${emailSamples.length} email(s)  |  ${docSamples.length} doc(s)`);
+  const summary = [
+    `${emailSamples.length} email(s)`,
+    `${docSamples.length} doc(s)`,
+    ...(notionToken ? [`${notionSamples.length} Notion page(s)`] : []),
+  ].join('  |  ');
+  log(`  ✓ ${summary}`);
 
-  const analysis = await analyzeStyle(emailSamples, docSamples);
+  const analysis = await analyzeStyle(emailSamples, docSamples, notionSamples);
 
   step('Writing skill file…');
-  writeSkill(analysis, emailSamples.length, docSamples.length);
+  writeSkill(analysis, emailSamples.length, docSamples.length, notionSamples.length);
 
   log(`\n✅ Done!\n`);
   log(`   Skill written to: .claude/commands/write-like-steven.md`);

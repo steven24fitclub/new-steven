@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.51.0",
+    "@notionhq/client": "^2.2.0",
     "googleapis": "^144.0.0"
   },
   "engines": {

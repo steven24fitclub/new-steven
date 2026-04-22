@@ -16,6 +16,7 @@
 
 const { google } = require('googleapis');
 const Anthropic = require('@anthropic-ai/sdk');
+const { Client: NotionClient } = require('@notionhq/client');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
@@ -39,9 +40,11 @@ const SCOPES = [
 
 const EMAIL_LIMIT = 50;
 const DOCS_LIMIT = 10;
+const NOTION_PAGES_LIMIT = 20;
 // Max chars to include from each source to stay within token budgets
 const MAX_EMAIL_CHARS = 3000;
 const MAX_DOC_CHARS = 5000;
+const MAX_NOTION_CHARS = 5000;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -309,9 +312,67 @@ async function fetchRecentDocs(auth) {
   return docs;
 }
 
+// ── Notion ────────────────────────────────────────────────────────────────────
+
+function extractRichText(richText) {
+  return (richText || []).map((t) => t.plain_text).join('');
+}
+
+function extractBlockText(block) {
+  const type = block.type;
+  const data = block[type];
+  if (!data || !data.rich_text) return '';
+  return extractRichText(data.rich_text);
+}
+
+async function fetchNotionPageContent(notion, pageId) {
+  try {
+    const res = await notion.blocks.children.list({ block_id: pageId, page_size: 100 });
+    return res.results.map(extractBlockText).filter(Boolean).join('\n');
+  } catch {
+    return '';
+  }
+}
+
+async function fetchNotionPages(notionToken) {
+  step(`Fetching up to ${NOTION_PAGES_LIMIT} recent Notion pages…`);
+  const notion = new NotionClient({ auth: notionToken });
+
+  let results;
+  try {
+    const res = await notion.search({
+      filter: { property: 'object', value: 'page' },
+      sort: { direction: 'descending', timestamp: 'last_edited_time' },
+      page_size: NOTION_PAGES_LIMIT,
+    });
+    results = res.results;
+  } catch (err) {
+    log(`  Warning: Could not fetch Notion pages: ${err.message}`);
+    return [];
+  }
+
+  const pages = [];
+  for (const page of results) {
+    let title = 'Untitled';
+    const props = page.properties || {};
+    const titleProp = props.title || props.Name;
+    if (titleProp && titleProp.title) {
+      title = extractRichText(titleProp.title) || 'Untitled';
+    }
+
+    const text = await fetchNotionPageContent(notion, page.id);
+    if (!text.trim()) continue;
+
+    pages.push({ title, text: text.slice(0, MAX_NOTION_CHARS) });
+  }
+
+  step(`Fetched ${pages.length} Notion pages with content.`);
+  return pages;
+}
+
 // ── Style Analysis ────────────────────────────────────────────────────────────
 
-function buildSamplesBlock(emails, docs) {
+function buildSamplesBlock(emails, docs, notionPages = []) {
   const parts = [];
 
   if (emails.length > 0) {
@@ -330,10 +391,17 @@ function buildSamplesBlock(emails, docs) {
     });
   }
 
+  if (notionPages.length > 0) {
+    parts.push('\n=== NOTION PAGES ===\n');
+    notionPages.forEach((p, i) => {
+      parts.push(`--- Page ${i + 1}: ${p.title} ---\n\n${p.text}\n`);
+    });
+  }
+
   return parts.join('\n');
 }
 
-async function analyzeStyle(emails, docs) {
+async function analyzeStyle(emails, docs, notionPages = []) {
   step('Sending samples to Claude for style analysis (this may take a minute)…');
 
   const apiKey = process.env.ANTHROPIC_API_KEY;
@@ -345,11 +413,17 @@ async function analyzeStyle(emails, docs) {
   }
 
   const client = new Anthropic({ apiKey });
-  const samplesBlock = buildSamplesBlock(emails, docs);
+  const samplesBlock = buildSamplesBlock(emails, docs, notionPages);
+
+  const sources = [
+    emails.length > 0 ? 'sent emails' : null,
+    docs.length > 0 ? 'Google Docs' : null,
+    notionPages.length > 0 ? 'Notion pages' : null,
+  ].filter(Boolean).join(', ');
 
   const systemPrompt = `You are an expert writing analyst and ghostwriter. Your task is to analyze writing samples and produce a highly detailed, actionable style guide that enables someone else to write in that exact voice. Be specific, concrete, and exhaustive. Do not generalize — find the real patterns.`;
 
-  const userPrompt = `Analyze the following writing samples from a person named Steven. These are from his sent emails and Google Docs.
+  const userPrompt = `Analyze the following writing samples from a person named Steven. These are from his ${sources}.
 
 <writing_samples>
 ${samplesBlock}
@@ -435,10 +509,16 @@ Provide 8–12 concrete dos and don'ts in imperative form that Claude should fol
 
 // ── Skill File Generation ─────────────────────────────────────────────────────
 
-function writeSkillFile(styleAnalysis, emailCount, docCount) {
+function writeSkillFile(styleAnalysis, emailCount, docCount, notionCount = 0) {
   fs.mkdirSync(SKILL_DIR, { recursive: true });
 
   const timestamp = new Date().toISOString().slice(0, 10);
+  const sources = [
+    emailCount > 0 ? `${emailCount} sent emails` : null,
+    docCount > 0 ? `${docCount} Google Docs` : null,
+    notionCount > 0 ? `${notionCount} Notion pages` : null,
+  ].filter(Boolean).join(', ');
+
   const content = `# Write Like Steven
 
 Use this command to draft any content in Steven's authentic writing voice.
@@ -453,7 +533,7 @@ Use this command to draft any content in Steven's authentic writing voice.
 
 ---
 
-*Style profile generated on ${timestamp} from ${emailCount} sent emails and ${docCount} Google Docs.*
+*Style profile generated on ${timestamp} from ${sources}.*
 
 ---
 
@@ -501,24 +581,32 @@ async function main() {
 
   // 3. Fetch writing samples
   log('\nFetching your writing samples…');
-  const [emails, docs] = await Promise.all([
+  const notionToken = process.env.NOTION_TOKEN;
+
+  const [emails, docs, notionPages] = await Promise.all([
     fetchSentEmails(auth),
     fetchRecentDocs(auth),
+    notionToken ? fetchNotionPages(notionToken) : Promise.resolve([]),
   ]);
 
-  if (emails.length === 0 && docs.length === 0) {
-    die('No writing samples found. Make sure your Google account has sent emails or Docs.');
+  if (emails.length === 0 && docs.length === 0 && notionPages.length === 0) {
+    die('No writing samples found. Make sure your Google account has sent emails or Docs, or set NOTION_TOKEN.');
   }
 
-  log(`\n  ✓ ${emails.length} emails  |  ${docs.length} docs collected`);
+  const summary = [
+    `${emails.length} emails`,
+    `${docs.length} docs`,
+    ...(notionToken ? [`${notionPages.length} Notion pages`] : []),
+  ].join('  |  ');
+  log(`\n  ✓ ${summary} collected`);
 
   // 4. Analyze style
   log('\nAnalyzing writing style with Claude…');
-  const styleAnalysis = await analyzeStyle(emails, docs);
+  const styleAnalysis = await analyzeStyle(emails, docs, notionPages);
 
   // 5. Write skill file
   log('\nWriting Claude Code skill file…');
-  writeSkillFile(styleAnalysis, emails.length, docs.length);
+  writeSkillFile(styleAnalysis, emails.length, docs.length, notionPages.length);
 
   log(`\n✅ Done! Your skill is ready at:\n   ${SKILL_PATH}`);
   log('Invoke it in Claude Code with: /write-like-steven [what to write]\n');
