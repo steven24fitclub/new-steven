@@ -4,7 +4,10 @@
   "description": "Analyze your Gmail and Google Docs to build a personal writing style skill for Claude Code",
   "main": "setup.js",
   "scripts": {
-    "setup": "node setup.js"
+    "setup": "node setup.js",
+    "collect": "node collect.js",
+    "analyze": "node analyze.js",
+    "plan": "node plan.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.51.0",
