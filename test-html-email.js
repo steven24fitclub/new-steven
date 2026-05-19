@@ -22,9 +22,9 @@ const TEST_SUBJECT = 'Test – Meeting Confirmation Email Format';
 
 // ── Signature config — fill in your real URLs before going live ──────────────
 
-const CONTACT_CARD_IMAGE_URL = 'YOUR_CONTACT_CARD_IMAGE_URL';
-const BANNER_GIF_URL         = 'YOUR_BANNER_GIF_URL';
-const BOOKING_LINK_URL       = 'YOUR_BOOKING_LINK_URL';
+const CONTACT_CARD_IMAGE_URL = 'https://i.imgur.com/mREmnHa.jpg';
+const BANNER_GIF_URL         = 'https://i.imgur.com/SWH25v9.gif';
+const BOOKING_LINK_URL       = 'https://calendar.app.google/MqLVUwzwV6KnS4rz7';
 
 // ── HTML builder ─────────────────────────────────────────────────────────────
 
